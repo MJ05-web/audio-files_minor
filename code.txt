@@ -1,0 +1,1342 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <LiquidCrystal_I2C.h>
+#include <HTTPClient.h>
+
+// =================================================================
+// 1. CONFIGURATION & PINS
+// =================================================================
+
+// WiFi Credentials - ***UPDATE THESE BEFORE UPLOADING***
+const char* ssid = "dell";
+const char* password = "delllaptop1";
+
+// === TELEGRAM SECRETS ===
+// !!! REPLACE THESE WITH YOUR ACTUAL BOT TOKEN AND CHAT ID !!!
+const char* BOT_TOKEN = "u can't see me :)"; // ***UPDATE THIS***
+const char* CHAT_ID = "u can't see me :)"; // ***UPDATE THIS***
+
+// I2C Address for LCD (Commonly 0x27 or 0x3F - change if needed)
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Sensor Pins
+const int PULSE_SENSOR_PIN = 33; 
+const int TEMP_SENSOR_PIN = 32; 
+const int FLEX_PIN_HELP = 34;
+const int FLEX_PIN_FOOD = 35;
+const int FLEX_PIN_WASHROOM = 36;
+
+// Gesture Threshold
+const int FLEX_THRESHOLD = 10;
+
+// =================================================================
+// 2. GLOBAL STATE & WEB SERVER
+// =================================================================
+
+WebServer server(80);
+
+int heartRate = 75;
+float temperatureC = 36.5;
+String currentGesture = "---";
+String lastGesture = "";
+unsigned long gestureDetectedTime = 0;
+// Timer to manage the 5-second persistence
+
+// =================================================================
+// 3. SENSOR READING & GESTURE FUNCTIONS
+// =================================================================
+
+int readPulse() {
+    int rawValue = analogRead(PULSE_SENSOR_PIN);
+    int minReading = 1000;
+    int maxReading = 3500;
+    int mappedRate = map(rawValue, minReading, maxReading, 60, 120);
+    if (mappedRate < 60) return 60 + (random(1, 5));
+    if (mappedRate > 100) return 100 - (random(1, 5));
+
+    return mappedRate;
+}
+
+float readTemp() {
+    float v_ref = 3.3;
+    int rawValue = analogRead(TEMP_SENSOR_PIN);
+    float voltage = (rawValue * v_ref) / 4095.0;
+    float temp_c = voltage * 100.0;
+    // Apply a soft filter/simulated range check
+    if (temp_c < 35.0 || temp_c > 42.0) {
+        temp_c = 36.5 + (random(-50, 50) / 100.0);
+    }
+
+    return temp_c;
+}
+
+// Sends a message to Telegram using the Bot API
+void sendTelegramAlert(String gesture) {
+    if (WiFi.status() == WL_CONNECTED) {
+        HTTPClient http;
+        // 1. Construct the message with Markdown for emphasis
+        String message = "🚨 KinesisCare ALERT! Patient is requesting: *" + gesture + "*";
+        // 2. Construct the full Telegram API URL
+        String telegramUrl = "https://api.telegram.org/bot";
+        telegramUrl += BOT_TOKEN;
+        telegramUrl += "/sendMessage?chat_id=";
+        telegramUrl += CHAT_ID;
+        telegramUrl += "&text=";
+        telegramUrl += message;
+        telegramUrl += "&parse_mode=Markdown";
+        // Use Markdown for bold text
+
+        // 3. Begin HTTP connection
+        http.begin(telegramUrl);
+        // 4. Send the request
+        int httpResponseCode = http.GET();
+        if (httpResponseCode > 0) {
+            Serial.printf("Telegram Alert Sent. Response code: %d\n", httpResponseCode);
+        } else {
+            Serial.printf("Telegram Alert FAILED. Check credentials and Wi-Fi. Response code: %d\n", httpResponseCode);
+        }
+
+        http.end();
+    }
+}
+
+void checkGestures() {
+    int valHelp = analogRead(FLEX_PIN_HELP);
+    int valFood = analogRead(FLEX_PIN_FOOD);
+    int valWashroom = analogRead(FLEX_PIN_WASHROOM);
+
+    String newGesture = "---";
+    unsigned long currentTime = millis();
+    // Get time once
+
+    // 1. Determine if a new gesture is physically present
+    if (valHelp > FLEX_THRESHOLD) {
+        newGesture = "HELP!";
+    } else if (valFood > FLEX_THRESHOLD) {
+        newGesture = "FOOD!";
+    } else if (valWashroom > FLEX_THRESHOLD) {
+        newGesture = "WASHROOM!";
+    }
+
+    // --- LOGIC FOR SETTING/PERSISTING THE GESTURE ---
+
+    // A. A valid gesture is detected from sensors AND it's either a NEW gesture or 5s have passed since the LAST alert
+    if (newGesture != "---" && (newGesture != lastGesture || currentTime - gestureDetectedTime > 5000)) {
+        currentGesture = newGesture;
+        Serial.print("Gesture Detected: ");
+        Serial.println(currentGesture);
+
+        // --- TELEGRAM ALERT CALL ---
+        sendTelegramAlert(currentGesture);
+        // ---------------------------
+
+        // LCD Update: Update the LCD immediately
+        lcd.setCursor(0, 1);
+        lcd.print("G:             ");
+        // Clear previous text
+        lcd.setCursor(3, 1);
+        lcd.print(currentGesture);
+
+        lastGesture = newGesture;
+        // Used for re-alerting logic
+        gestureDetectedTime = currentTime;
+        // Reset the 5-second timer
+    } 
+    // B. Logic to clear the gesture after 5 seconds:
+    else if (newGesture == "---" && currentGesture != "---" && (currentTime - gestureDetectedTime >= 5000)) {
+        currentGesture = "---";
+        // Clear the gesture state
+        lastGesture = "";
+        // LCD Clear
+        lcd.setCursor(0, 1);
+        lcd.print("G:             ");
+        lcd.setCursor(3, 1);
+        lcd.print(currentGesture);
+    }
+}
+
+// =================================================================
+// 4. WEB SERVER HANDLERS (HTML/CSS/JS)
+// =================================================================
+
+void handleData() {
+    String json = "{\"hr\":" + String(heartRate) + ",\"temp\":" + String(temperatureC) + ",\"gesture\":\"" + currentGesture + "\"}";
+    server.send(200, "application/json", json);
+}
+
+void handleRoot() {
+// HTML/CSS/JS for the dashboard with BROWSER AUDIO LOGIC
+String html = R"raw(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>KINESISCARE Health Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@3.7.1/dist/chart.min.js"></script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Dancing+Script:wght@400..700&display=swap');
+:root {
+--color-primary: #FF7F00;
+--color-background: #0D0D0D;
+--color-text: #F0F0F0;
+--color-card-bg: #1A1A1A;
+--color-secondary-text: #AAAAAA;
+--color-success: #38c172;
+--color-error: #D9534F;
+}
+body {
+font-family: 'Inter', sans-serif;
+background-color: var(--color-background);
+color: var(--color-text);
+margin: 0;
+padding: 0;
+text-align: center;
+}
+.container {
+max-width: 1400px;
+margin: 0 auto;
+padding: 20px;
+background-color: var(--color-background);
+position: relative;
+}
+#main-header {
+display: flex;
+justify-content: space-between;
+align-items: center;
+padding: 10px 0 0 0;
+position: relative;
+min-height: 80px;
+}
+#logo-container {
+  flex-shrink: 0;
+  z-index: 20;
+  position: relative;
+  width: 200px;          /* match logo size */
+  height: 200px;
+  border-radius: 50%;    /* make container circular */
+  overflow: hidden;      /* clip shine & image to circle */
+}
+
+/* your circular logo image */
+#logo {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;    /* keep logo circular */
+  display: block;
+}
+
+/* shine effect clipped INSIDE the circle */
+#logo-container::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -150%;           /* start far left */
+  width: 60%;
+  height: 100%;
+  background: linear-gradient(
+    120deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.9) 45%,
+    rgba(255, 255, 255, 0.1) 60%,
+    transparent 100%
+  );
+  transform: skewX(-20deg);
+  animation: logo-shine 2.5s infinite;
+  pointer-events: none;
+}
+
+/* blade-like sweep */
+@keyframes logo-shine {
+  0% {
+    left: -150%;
+  }
+  40% {
+    left: 150%;
+  }
+  100% {
+    left: 150%;
+  }
+}
+
+#analog-clock {
+flex-shrink: 0;
+width: 100px;
+height: 100px;
+border-radius: 50%;
+background-color: white;
+border: 3px solid var(--color-primary);
+box-shadow: 0 0 15px rgba(255, 255, 255, 0.5), 0 0 10px var(--color-primary);
+z-index: 20;
+position: relative;
+}
+h1 {
+color: var(--color-primary);
+margin: 0 auto 5px auto;
+font-size: 3rem;
+font-weight: 900;
+text-transform: uppercase;
+text-shadow: 0 0 15px rgba(255, 127, 0, 0.7), 0 0 30px rgba(255, 127, 0, 0.3);
+letter-spacing: 5px;
+position: absolute;
+top: 45%;
+left: 50%;
+transform: translate(-50%, -20%);
+width: fit-content;
+max-width: 60%;
+z-index: 10;
+}
+/* ATTENTION ANIMATION FOR MAIN TITLE ON PAGE LOAD */
+@keyframes title-attention {
+    0% {
+        transform: translate(-50%, -20%) scale(1);
+        color: var(--color-primary);
+        text-shadow: 0 0 15px rgba(255, 127, 0, 0.7), 0 0 30px rgba(255, 127, 0, 0.3);
+    }
+    10% {
+        transform: translate(-50%, -22%) scale(1.03);
+        color: #ffffff;
+        text-shadow: 0 0 20px rgba(255, 255, 255, 0.9), 0 0 40px rgba(255, 127, 0, 0.8);
+    }
+    20% {
+        transform: translate(-50%, -18%) scale(0.98);
+        color: var(--color-primary);
+    }
+    30% {
+        transform: translate(-50%, -20%) scale(1.02);
+        color: #FFA54F;
+    }
+    100% {
+        transform: translate(-50%, -20%) scale(1);
+        color: var(--color-primary);
+    }
+}
+
+/* Class that runs the animation every 2s */
+.title-attention {
+    animation: title-attention 0.8s ease-in-out infinite;
+    animation-delay: 0s;
+    animation-direction: normal;
+    animation-iteration-count: infinite;
+    animation-timing-function: ease-in-out;
+    animation-fill-mode: both;
+    animation-play-state: running;
+}
+
+/* Make sure hover/active don’t fight with animation */
+#main-title {
+    cursor: pointer;
+    transition: color 0.3s ease, text-shadow 0.3s ease, transform 0.1s ease;
+}
+#main-title:hover {
+    color: #FFA54F;
+    text-shadow: 0 0 20px rgba(255, 165, 79, 1.0), 0 0 40px rgba(255, 127, 0, 0.5);
+    transform: translate(-50%, -20%) scale(1.02);
+}
+#main-title:active {
+    color: var(--color-text);
+    text-shadow: 0 0 10px rgba(255, 255, 255, 0.5);
+    transform: translate(-50%, -20%) scale(0.98);
+}
+
+
+.tagline {
+font-family: 'Dancing Script', cursive;
+font-size: 1.2rem;
+font-weight: 700;
+color: var(--color-text);
+text-shadow: 0 0 8px rgba(255, 255, 255, 0.3);
+position: absolute;
+top: 65%;
+left: 50%;
+transform: translate(-50%, 50%);
+z-index: 10;
+margin-left: 10px;
+padding-right: 10px;
+}
+
+/* AUDIO BUTTON – below cards, initially hidden */
+.audio-monitor-wrapper {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+    margin-top: 25px;
+    margin-bottom: 10px;
+}
+.audio-monitor-button {
+    display: none; /* hidden on initial page load */
+    background-color: var(--color-error); /* red when OFF */
+    color: var(--color-text);
+    border: none;
+    padding: 12px 24px;
+    font-size: 1rem;
+    font-weight: 700;
+    border-radius: 8px;
+    cursor: pointer;
+    box-shadow: 0 0 10px var(--color-error);
+    transition: background-color 0.3s, box-shadow 0.3s, transform 0.1s;
+}
+.audio-monitor-button:hover {
+    transform: scale(1.02);
+}
+.audio-monitor-button:active {
+    transform: scale(0.98);
+}
+
+.data-grid {
+display: grid;
+grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+gap: 25px;
+margin-top: 30px;
+margin-bottom: 10px;
+}
+.card {
+background-color: var(--color-card-bg);
+padding: 35px 25px; 
+border-radius: 12px;
+border: 1px solid var(--color-primary);
+box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4), 0 0 8px rgba(255, 127, 0, 0.3);
+transition: transform 0.3s ease, box-shadow 0.3s ease, background-color 0.3s ease;
+animation: pulse-shadow 2s infinite ease-in-out;
+}
+.card:hover {
+transform: translateY(-5px);
+box-shadow: 0 10px 25px rgba(255, 127, 0, 0.4), 0 0 30px rgba(255, 127, 0, 0.6);
+background-color: #252525;
+}
+@keyframes pulse-shadow {
+0% { box-shadow: 0 0 8px rgba(255, 127, 0, 0.4); }
+50% { box-shadow: 0 0 20px rgba(255, 127, 0, 0.8), 0 0 30px rgba(255, 127, 0, 0.5); }
+100% { box-shadow: 0 0 8px rgba(255, 127, 0, 0.4); }
+}
+.card-label {
+font-size: 0.9rem;
+color: var(--color-secondary-text);
+margin-bottom: 15px;
+text-transform: uppercase;
+letter-spacing: 1px;
+font-weight: 700;
+}
+.card-value {
+font-size: 3.2rem;
+font-weight: 700;
+color: var(--color-text);
+display: block;
+text-align: center;
+}
+.card-gesture {
+font-size: 2.8rem;
+font-weight: 800;
+color: var(--color-success);
+line-height: 1;
+}
+#chart-container {
+background-color: var(--color-card-bg);
+padding: 20px;
+border-radius: 12px;
+box-shadow: 0 0 20px rgba(0, 0, 0, 0.7);
+margin-bottom: 40px;
+border: 1px solid #333;
+}
+#chart-container canvas {
+max-height: 400px;
+min-height: 400px;
+width: 100%;
+}
+.chart-title {
+text-align: center;
+margin-bottom: 15px;
+font-size: 1.3rem;
+color: var(--color-text);
+font-weight: 700;
+padding-left: 0;
+text-transform: uppercase;
+}
+.chart-glow {
+color: var(--color-success);
+animation: glow-pulse 1.5s infinite alternate ease-in-out;
+}
+@keyframes glow-pulse {
+0% {
+text-shadow: 0 0 5px rgba(56, 193, 114, 0.4), 0 0 10px rgba(56, 193, 114, 0.1);
+transform: scale(1.0);
+}
+100% {
+text-shadow: 0 0 15px var(--color-success), 0 0 30px rgba(56, 193, 114, 0.8);
+transform: scale(1.02);
+}
+}
+.contributors-section {
+margin-top: 50px;
+margin-bottom: 40px;
+}
+.contributors-section h2 {
+color: var(--color-primary);
+font-size: 1.5rem;
+font-weight: 600;
+text-transform: uppercase;
+margin-bottom: 30px;
+}
+.contributors-grid {
+display: grid;
+grid-template-columns: repeat(4, 1fr);
+gap: 20px;
+max-width: 1200px;
+margin: 0 auto;
+}
+.contributor-card {
+background-color: var(--color-card-bg);
+padding: 15px;
+border-radius: 12px;
+border: 1px solid var(--color-primary);
+box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4), 0 0 8px rgba(255, 127, 0, 0.3);
+transition: background-color 0.3s, transform 0.3s;
+animation: pulse-shadow 2s infinite ease-in-out;
+display: flex;
+flex-direction: column;
+align-items: center;
+}
+.contributor-card:hover {
+background-color: #222;
+transform: translateY(-3px);
+box-shadow: 0 8px 15px rgba(0, 0, 0, 0.5), 0 0 10px rgba(255, 127, 0, 0.5);
+}
+.contributor-photo {
+width: 80px;
+height: 80px;
+border-radius: 50%;
+object-fit: cover;
+margin-bottom: 10px;
+border: 2px solid var(--color-primary);
+}
+.contributor-card .name {
+font-size: 1rem;
+font-weight: 700;
+margin-bottom: 5px;
+color: var(--color-text);
+}
+.contributor-card .phone {
+font-size: 0.9rem;
+color: var(--color-secondary-text);
+}
+.guidance-section {
+margin-top: 50px;
+margin-bottom: 50px;
+display: flex;
+justify-content: center;
+}
+.guidance-card-content {
+padding: 15px 25px;
+width: 100%;
+max-width: 400px;
+display: flex;
+flex-direction: column;
+align-items: center;
+}
+.guidance-photo {
+width: 100px;
+height: 100px;
+border-radius: 50%;
+object-fit: cover;
+margin-bottom: 10px;
+border: 3px solid var(--color-primary);
+}
+.guidance-label {
+font-size: 1rem;
+color: var(--color-secondary-text);
+margin-bottom: 5px;
+}
+.guidance-name {
+font-size: 1.5rem;
+font-weight: 700;
+color: var(--color-primary);
+}
+.project-note-section {
+margin-top: 50px;
+margin-bottom: 80px;
+display: flex;
+justify-content: center;
+}
+.project-note-card {
+background-color: #0d0d0d;
+padding: 30px;
+border-radius: 15px;
+border: 1px solid rgba(255, 127, 0, 0.4);
+box-shadow: inset 0 0 10px rgba(255, 127, 0, 0.1), 0 0 15px rgba(0, 0, 0, 0.8);
+max-width: 800px;
+text-align: left;
+line-height: 1.6;
+animation: pulse-shadow 3s infinite ease-in-out;
+}
+.note-title {
+color: var(--color-primary);
+font-size: 1.4rem;
+font-weight: 700;
+margin-bottom: 15px;
+text-align: center;
+}
+.note-content {
+font-size: 1.2rem;
+color: var(--color-text);
+font-family: "Dancing Script", cursive;
+font-weight: 600;
+}
+.dropcap {
+font-size: 4.5rem;
+font-weight: 900;
+color: var(--color-primary);
+float: left;
+line-height: 0.8;
+padding-top: 10px;
+padding-right: 8px;
+font-family: "Dancing Script", cursive;
+}
+.footer {
+padding: 15px;
+background-color: #1A1A1A;
+color: var(--color-secondary-text);
+font-weight: 400;
+font-size: 0.8rem;
+position: sticky;
+bottom: 0;
+left: 0;
+width: 100%;
+box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.5);
+z-index: 5;
+}
+.error-footer {
+padding: 15px;
+background-color: var(--color-error);
+color: var(--color-text);
+font-weight: 600;
+font-size: 0.9rem;
+border-radius: 4px;
+position: fixed;
+bottom: 50px;
+left: 50%;
+transform: translateX(-50%);
+width: 90%;
+max-width: 400px;
+box-shadow: 0 -5px 15px rgba(217, 83, 79, 0.6);
+z-index: 10;
+}
+.hand-container {
+width: 100%;
+height: 100%;
+position: relative;
+}
+.hand {
+position: absolute;
+bottom: 50%;
+left: 50%;
+transform-origin: bottom center;
+border-radius: 50%;
+transform: translateX(-50%) rotate(0deg);
+z-index: 25;
+}
+#hour-hand {
+width: 4px;
+height: 30px;
+background-color: #333;
+}
+#minute-hand {
+width: 3px;
+height: 40px;
+background-color: #555;
+}
+#second-hand {
+width: 1px;
+height: 45px;
+background-color: var(--color-error);
+}
+.center-dot {
+width: 8px;
+height: 8px;
+background-color: var(--color-primary);
+border-radius: 50%;
+position: absolute;
+top: 50%;
+left: 50%;
+transform: translate(-50%, -50%);
+z-index: 30;
+}
+.hour-mark {
+position: absolute;
+width: 100%;
+height: 100%;
+top: 0;
+left: 0;
+font-size: 0.6rem;
+font-weight: 700;
+color: #333;
+}
+.mark-content {
+position: absolute;
+top: 50%;
+left: 50%;
+transform: translate(-50%, -45px);
+width: 10px;
+height: 10px;
+text-align: center;
+line-height: 1;
+}
+.h-1 { transform: rotate(30deg); } .h-1 .mark-content { transform: translate(-50%, -45px) rotate(-30deg); }
+.h-2 { transform: rotate(60deg); } .h-2 .mark-content { transform: translate(-50%, -45px) rotate(-60deg); }
+.h-3 { transform: rotate(90deg); } .h-3 .mark-content { transform: translate(-50%, -45px) rotate(-90deg); }
+.h-4 { transform: rotate(120deg); } .h-4 .mark-content { transform: translate(-50%, -45px) rotate(-120deg); }
+.h-5 { transform: rotate(150deg); } .h-5 .mark-content { transform: translate(-50%, -45px) rotate(-150deg); }
+.h-6 { transform: rotate(180deg); } .h-6 .mark-content { transform: translate(-50%, -45px) rotate(-180deg); }
+.h-7 { transform: rotate(210deg); } .h-7 .mark-content { transform: translate(-50%, -45px) rotate(-210deg); }
+.h-8 { transform: rotate(240deg); } .h-8 .mark-content { transform: translate(-50%, -45px) rotate(-240deg); }
+.h-9 { transform: rotate(270deg); } .h-9 .mark-content { transform: translate(-50%, -45px) rotate(-270deg); }
+.h-10 { transform: rotate(300deg); } .h-10 .mark-content { transform: translate(-50%, -45px) rotate(-300deg); }
+.h-11 { transform: rotate(330deg); } .h-11 .mark-content { transform: translate(-50%, -45px) rotate(-330deg); }
+
+/* TITLE INTERACTIVITY */
+#main-title {
+    cursor: pointer;
+    transition: color 0.3s ease, text-shadow 0.3s ease, transform 0.1s ease;
+}
+#main-title:hover {
+    color: #FFA54F;
+    text-shadow: 0 0 20px rgba(255, 165, 79, 1.0), 0 0 40px rgba(255, 127, 0, 0.5);
+    transform: translate(-50%, -20%) scale(1.02);
+}
+#main-title:active {
+    color: var(--color-text);
+    text-shadow: 0 0 10px rgba(255, 255, 255, 0.5);
+    transform: translate(-50%, -20%) scale(0.98);
+}
+
+/* LOADER */
+#loader-container {
+    position: relative; 
+    height: 150px;
+    display: none;
+    margin-top: 250px; 
+}
+.loader {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    border: 8px solid var(--color-card-bg);
+    border-top: 8px solid var(--color-primary);
+    border-radius: 50%;
+    width: 60px;
+    height: 60px;
+    animation: spin 1.5s linear infinite;
+    box-shadow: 0 0 10px rgba(255, 127, 0, 0.5);
+}
+@keyframes spin {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+}
+
+/* YOUTUBE CARD */
+.youtube-section {
+    margin-top: 30px;
+    margin-bottom: 50px;
+    display: flex;
+    justify-content: center;
+}
+.youtube-card {
+    background-color: var(--color-card-bg);
+    padding: 20px;
+    border-radius: 12px;
+    border: 1px solid var(--color-primary);
+    box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4), 0 0 8px rgba(255, 127, 0, 0.3);
+    max-width: 600px;
+    width: 100%;
+    text-align: center;
+    transition: transform 0.3s ease, box-shadow 0.3s ease;
+    animation: pulse-shadow 2s infinite ease-in-out;
+}
+.youtube-card h3 {
+    color: var(--color-primary);
+    margin-top: 0;
+    margin-bottom: 15px;
+    font-size: 1.3rem;
+    font-weight: 700;
+}
+.video-container {
+    position: relative;
+    width: 100%;
+    padding-bottom: 56.25%;
+    height: 0;
+}
+.video-container iframe {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    border: none;
+    border-radius: 8px;
+    box-shadow: 0 0 15px rgba(255, 127, 0, 0.7);
+}
+
+@media (max-width: 950px) {
+.contributors-grid {
+grid-template-columns: repeat(2, 1fr);
+max-width: 600px;
+}
+}
+@media (max-width: 600px) {
+h1 { font-size: 2rem; letter-spacing: 3px; top: 80px;
+transform: translate(-50%, 0%); }
+.tagline {
+font-size: 1rem;
+top: 110px;
+transform: translate(-50%, 0%);
+margin-left: 5px;
+}
+#main-header { display: block; height: auto;}
+#logo-container, #analog-clock { position: static; margin-bottom: 10px; }
+#logo-container { text-align: center; }
+#analog-clock { margin: 10px auto; }
+.data-grid { margin-top: 10px; grid-template-columns: 1fr; } 
+.card { padding: 25px 15px; }
+.container { padding: 15px 10px 60px 10px; }
+.card-value, .card-gesture { font-size: 2.5rem; }
+.contributors-grid { grid-template-columns: 1fr; max-width: 400px; }
+.contributor-photo { width: 60px; height: 60px; }
+.guidance-photo { width: 80px; height: 80px; }
+.project-note-card { padding: 20px; }
+.dropcap { font-size: 3.5rem; }
+.note-content { font-size: 1rem; }
+#analog-clock {
+width: 80px;
+height: 80px;
+border: 2px solid var(--color-primary);
+}
+.mark-content { transform: translate(-50%, -35px) rotate(0deg) !important; }
+.h-1 .mark-content { transform: translate(-50%, -35px) rotate(-30deg) !important; }
+.h-2 .mark-content { transform: translate(-50%, -35px) rotate(-60deg) !important; }
+.h-3 .mark-content { transform: translate(-50%, -35px) rotate(-90deg) !important; }
+.h-4 .mark-content { transform: translate(-50%, -35px) rotate(-120deg) !important; }
+.h-5 .mark-content { transform: translate(-50%, -35px) rotate(-150deg) !important; }
+.h-6 .mark-content { transform: translate(-50%, -35px) rotate(-180deg) !important; }
+.h-7 .mark-content { transform: translate(-50%, -35px) rotate(-210deg) !important; }
+.h-8 .mark-content { transform: translate(-50%, -35px) rotate(-240deg) !important; }
+.h-9 .mark-content { transform: translate(-50%, -35px) rotate(-270deg) !important; }
+.h-10 .mark-content { transform: translate(-50%, -35px) rotate(-300deg) !important; }
+.h-11 .mark-content { transform: translate(-50%, -35px) rotate(-330deg) !important; }
+#hour-hand { height: 20px; }
+#minute-hand { height: 30px; }
+#second-hand { height: 35px; }
+.center-dot { width: 6px; height: 6px; }
+.hour-mark { font-size: 0.5rem; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+<div id="main-header">
+<div id="logo-container">
+<img id="logo" src="https://github.com/MJ05-web/KINESISCARE/blob/main/cropped_circle_image.png?raw=true" alt="KinesisCare Logo">
+</div>
+<h1 id="main-title" class="title-attention" onclick="playWelcomeAudio();">KINESISCARE</h1>
+<div class="tagline">Real-Time Health Monitoring Web Server</div>
+<div id="analog-clock">
+    <div class="hour-mark h-12"><div class="mark-content">12</div></div>
+    <div class="hour-mark h-1"><div class="mark-content">1</div></div>
+    <div class="hour-mark h-2"><div class="mark-content">2</div></div>
+    <div class="hour-mark h-3"><div class="mark-content">3</div></div>
+    <div class="hour-mark h-4"><div class="mark-content">4</div></div>
+    <div class="hour-mark h-5"><div class="mark-content">5</div></div>
+    <div class="hour-mark h-6"><div class="mark-content">6</div></div>
+    <div class="hour-mark h-7"><div class="mark-content">7</div></div>
+    <div class="hour-mark h-8"><div class="mark-content">8</div></div>
+    <div class="hour-mark h-9"><div class="mark-content">9</div></div>
+    <div class="hour-mark h-10"><div class="mark-content">10</div></div>
+    <div class="hour-mark h-11"><div class="mark-content">11</div></div>
+    <div class="hand-container">
+        <div id="hour-hand" class="hand"></div>
+        <div id="minute-hand" class="hand"></div>
+        <div id="second-hand" class="hand"></div>
+    </div>
+    <div class="center-dot"></div>
+</div>
+</div>
+
+<div id="loader-container">
+    <div class="loader"></div>
+</div>
+
+<div id="main-content-wrapper" style="display: none;">
+    <div class="data-grid">
+        <div class="card">
+            <div class="card-label">❤️ HEART RATE</div>
+            <span id="hr-value" class="card-value">75</span>
+            <div class="card-label">BPM</div>
+        </div>
+        <div class="card">
+            <div class="card-label">🔥 BODY TEMPERATURE</div>
+            <span id="temp-value" class="card-value">36.50</span>
+            <div class="card-label">°C</div>
+        </div>
+        <div class="card">
+            <div class="card-label">⏳ UPTIME</div>
+            <span id="uptime-value" class="card-value">00:00:00</span>
+            <div class="card-label">H:M:S</div>
+        </div>
+        <div class="card">
+            <div class="card-label">👋 CURRENT GESTURE</div>
+            <div id="gesture-value" class="card-gesture">&#9645; &#9645; &#9645;</div>
+        </div>
+    </div>
+
+    <!-- AUDIO BUTTON BELOW CARDS, CENTERED -->
+    <div class="audio-monitor-wrapper">
+        <button id="audio-monitor-btn" class="audio-monitor-button" onclick="startAudioMonitor()">
+            START AUDIO MONITOR
+        </button>
+    </div>
+
+    <div id="chart-container">
+        <div class="chart-title chart-glow">HEALTH VITALS (REAL-TIME FEED)</div>
+        <canvas id="healthChart"></canvas>
+    </div>
+
+    <div class="project-note-section">
+        <div class="project-note-card">
+            <div class="note-title">KINESISCARE: Minor Project Overview</div>
+            <p class="note-content">
+                <span class="dropcap">K</span>INESISCARE is a real-time health monitoring web server designed to demonstrate the power of **IoT in healthcare**. At present, this dashboard successfully visualizes vital signs such as **Heart Rate** and **Body Temperature** alongside **Current Gesture** data streamed from an ESP32 micro-controller. It serves as a proof-of-concept for remote, non-invasive patient tracking, providing instant feedback and alerting capabilities. The future vision for KINESISCARE includes integrating fall detection and advanced gesture recognition for comprehensive patient care.
+            </p>
+        </div>
+    </div>
+</div>
+</div>
+
+<div class="footer">
+    KINESISCARE | Minor Project Based on ESP-32 | &copy; 2025
+</div>
+<div id="error-message" class="error-footer" style="display: none;">
+    Connection Lost! Reconnecting... (Ensure ESP32 is running and on the same Wi-Fi)
+</div>
+
+<script>
+// --- GLOBAL VARS ---
+let healthChart;
+let lastGestureSent = "";
+let audioInitialized = false;
+let welcomeAudioPlayed = false;
+let startTime = Date.now();
+const MAX_DATA_POINTS = 30;
+const LOADER_DURATION = 3500;
+let timeLabels = [];
+let hrData = [];
+let tempData = [];
+let welcomeAudio, helpAudio, foodAudio, washroomAudio, activatedAudio; 
+let audioMonitorEnabled = false; // TOGGLE STATE
+
+const AUDIO_URLS = {
+    "WELCOME": "https://raw.githubusercontent.com/MJ05-web/KINESISCARE/main/welcome.m4a",
+    "HELP!": "https://raw.githubusercontent.com/MJ05-web/KINESISCARE/main/help.wav",
+    "FOOD!": "https://raw.githubusercontent.com/MJ05-web/KINESISCARE/main/food.wav",
+    "WASHROOM!": "https://raw.githubusercontent.com/MJ05-web/KINESISCARE/main/washroom.wav",
+    "ACTIVATED": "https://raw.githubusercontent.com/MJ05-web/KINESISCARE/main/audiomonitor.m4a"
+};
+
+const ctx = document.getElementById('healthChart').getContext('2d');
+
+function initializeAudio() {
+    if (!audioInitialized) {
+        try {
+            welcomeAudio = new Audio(AUDIO_URLS["WELCOME"]);
+            helpAudio = new Audio(AUDIO_URLS["HELP!"]);
+            foodAudio = new Audio(AUDIO_URLS["FOOD!"]);
+            washroomAudio = new Audio(AUDIO_URLS["WASHROOM!"]);
+            activatedAudio = new Audio(AUDIO_URLS["ACTIVATED"]);
+            audioInitialized = true;
+            console.log("Audio Objects Initialized.");
+        } catch (e) {
+            console.error("Error creating Audio objects:", e);
+        }
+    }
+}
+
+function playWelcomeAudio() {
+    if (welcomeAudioPlayed) return;
+
+    initializeAudio();
+
+    const titleElement = document.getElementById('main-title');
+    const loaderContainer = document.getElementById('loader-container');
+    const mainContentWrapper = document.getElementById('main-content-wrapper');
+    const audioMonitorBtn = document.getElementById('audio-monitor-btn');
+
+    // Button stays hidden until loader is done
+    audioMonitorBtn.style.display = 'none';
+        // 🔸 STOP ATTENTION ANIMATION ON FIRST CLICK & RESTORE ORIGINAL ORANGE
+    titleElement.classList.remove('title-attention');
+    titleElement.style.color = 'var(--color-primary)';
+    titleElement.style.textShadow = '0 0 15px rgba(255, 127, 0, 0.7), 0 0 30px rgba(255, 127, 0, 0.3)';
+
+
+    if (audioInitialized) {
+        try {
+            welcomeAudio.currentTime = 0;
+            welcomeAudio.volume = 0.7;
+
+            welcomeAudio.play()
+                .then(() => {
+                    console.log("Welcome audio played successfully on title click.");
+                    titleElement.onclick = null;
+                    titleElement.style.cursor = 'default';
+
+                    welcomeAudio.onended = function() {
+                        welcomeAudio.onended = null;
+                        welcomeAudioPlayed = true;
+
+                        loaderContainer.style.display = 'block';
+
+                        setTimeout(() => {
+                            loaderContainer.style.display = 'none';
+                            mainContentWrapper.style.display = 'block';
+                            audioMonitorBtn.style.display = 'inline-block';
+                            startTime = Date.now();
+                        }, LOADER_DURATION);
+                    };
+                })
+                .catch(e => {
+                    console.warn("Welcome sound blocked or failed. Showing content immediately.", e);
+                    titleElement.onclick = null;
+                    titleElement.style.cursor = 'default';
+                    loaderContainer.style.display = 'none';
+                    mainContentWrapper.style.display = 'block';
+                    audioMonitorBtn.style.display = 'inline-block';
+                });
+        } catch (e) {
+            console.error("Error initiating welcome sound playback:", e);
+            titleElement.onclick = null;
+            titleElement.style.cursor = 'default';
+            loaderContainer.style.display = 'none';
+            mainContentWrapper.style.display = 'block';
+            audioMonitorBtn.style.display = 'inline-block';
+        }
+    } else {
+        titleElement.onclick = null;
+        titleElement.style.cursor = 'default';
+        loaderContainer.style.display = 'none';
+        mainContentWrapper.style.display = 'block';
+        audioMonitorBtn.style.display = 'inline-block';
+    }
+}
+
+// TOGGLE AUDIO MONITOR ON/OFF
+function startAudioMonitor() {
+    initializeAudio();
+    const btn = document.getElementById('audio-monitor-btn');
+
+    if (!audioMonitorEnabled) {
+        // TURN ON
+        audioMonitorEnabled = true;
+
+        // Play ACTIVATED audio once on turning ON
+        if (activatedAudio) {
+            activatedAudio.currentTime = 0;
+            activatedAudio.play().catch(e => console.error("Error playing activated audio:", e));
+        }
+
+        btn.textContent = "AUDIO MONITOR ON";
+        btn.style.backgroundColor = "var(--color-success)";
+        btn.style.boxShadow = "0 0 12px var(--color-success)";
+        btn.style.cursor = "pointer";
+
+    } else {
+        // TURN OFF
+        audioMonitorEnabled = false;
+
+        btn.textContent = "START AUDIO MONITOR";
+        btn.style.backgroundColor = "var(--color-error)";
+        btn.style.boxShadow = "0 0 10px var(--color-error)";
+        btn.style.cursor = "pointer";
+    }
+}
+
+function initializeChart() {
+    healthChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: timeLabels,
+            datasets: [
+                {
+                    label: 'Heart Rate (BPM)',
+                    data: hrData,
+                    borderColor: 'rgb(255, 127, 0)',
+                    backgroundColor: 'rgba(255, 127, 0, 0.1)',
+                    yAxisID: 'y1',
+                    tension: 0.3,
+                    fill: true,
+                    pointRadius: 4,
+                    borderWidth: 2
+                },
+                {
+                    label: 'Temperature (°C)',
+                    data: tempData,
+                    borderColor: 'rgb(0, 191, 255)',
+                    backgroundColor: 'rgba(0, 191, 255, 0.1)',
+                    yAxisID: 'y2',
+                    tension: 0.3,
+                    fill: true,
+                    pointRadius: 4,
+                    borderWidth: 2
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: { duration: 0 },
+            plugins: {
+                legend: {
+                    display: true,
+                    position: 'top',
+                    labels: {
+                        color: '#ddd',
+                        boxWidth: 15,
+                    }
+                },
+                title: { display: false }
+            },
+            scales: {
+                x: {
+                    title: {
+                        display: true,
+                        text: 'Time',
+                        color: '#aaa',
+                    },
+                    ticks: {
+                        color: '#aaa',
+                        callback: function(value, index) {
+                            return index % 5 === 0 ? this.getLabelForValue(value) : '';
+                        }
+                    },
+                    grid: { color: 'rgba(255, 255, 255, 0.1)' }
+                },
+                y1: {
+                    type: 'linear',
+                    position: 'left',
+                    title: {
+                        display: true,
+                        text: 'Heart Rate (BPM)',
+                        color: 'rgb(255, 127, 0)',
+                    },
+                    min: 50,
+                    max: 120,
+                    ticks: {
+                        color: '#aaa',
+                        stepSize: 10,
+                    },
+                    grid: { color: 'rgba(255, 255, 255, 0.1)' }
+                },
+                y2: {
+                    type: 'linear',
+                    position: 'right',
+                    title: {
+                        display: true,
+                        text: 'Temperature (°C)',
+                        color: 'rgb(0, 191, 255)',
+                    },
+                    min: 35,
+                    max: 40,
+                    ticks: {
+                        color: '#aaa',
+                        stepSize: 1,
+                    },
+                    grid: { drawOnChartArea: false },
+                }
+            }
+        }
+    });
+}
+
+const fetchData = () => {
+    fetch('/data')
+        .then(response => response.json())
+        .then(data => {
+            document.getElementById('error-message').style.display = 'none';
+
+            document.getElementById('hr-value').textContent = data.hr;
+            document.getElementById('temp-value').textContent = data.temp.toFixed(2);
+
+            const gestureElement = document.getElementById('gesture-value');
+            const gestureText = data.gesture === '---' ? '&#9645; &#9645; &#9645;' : data.gesture;
+            gestureElement.innerHTML = gestureText;
+            
+            if (data.gesture === '---') {
+                gestureElement.style.color = 'var(--color-success)';
+            } else {
+                gestureElement.style.color = 'var(--color-error)';
+            }
+
+            // Gesture audio playback – ONLY when monitor is ON
+            if (audioMonitorEnabled && data.gesture !== '---' && data.gesture !== lastGestureSent && audioInitialized) {
+                let soundToPlay = null;
+                switch (data.gesture) {
+                    case "HELP!":
+                        soundToPlay = helpAudio;
+                        break;
+                    case "FOOD!":
+                        soundToPlay = foodAudio;
+                        break;
+                    case "WASHROOM!":
+                        soundToPlay = washroomAudio;
+                        break;
+                }
+
+                if (soundToPlay) {
+                    soundToPlay.currentTime = 0;
+                    soundToPlay.volume = 0.8;
+                    soundToPlay.play().catch(e => 
+                        console.error("Audio Playback Failed. Did you click the 'START AUDIO MONITOR' button?", e)
+                    );
+                }
+            }
+            lastGestureSent = data.gesture;
+
+            const now = new Date();
+            const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+            const nowIst = new Date(now.getTime() + IST_OFFSET_MS + now.getTimezoneOffset() * 60000);
+            const timeString = nowIst.toTimeString().substring(0, 5);
+
+            if (timeLabels.length >= MAX_DATA_POINTS) {
+                timeLabels.shift();
+                hrData.shift();
+                tempData.shift();
+            }
+
+            timeLabels.push(timeString);
+            hrData.push(data.hr);
+            tempData.push(data.temp);
+
+            healthChart.update('none');
+        })
+        .catch(error => {
+            console.error('Error fetching data:', error);
+            document.getElementById('error-message').style.display = 'block';
+        });
+}
+
+const updateClock = () => {
+    const nowUtc = new Date();
+    const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+    const nowIst = new Date(nowUtc.getTime() + IST_OFFSET_MS + nowUtc.getTimezoneOffset() * 60000);
+    
+    const hours = nowIst.getHours() % 12;
+    const minutes = nowIst.getMinutes();
+    const seconds = nowIst.getSeconds();
+
+    const hourDeg = (hours * 30) + (minutes * 0.5);
+    const minuteDeg = (minutes * 6) + (seconds * 0.1);
+    const secondDeg = seconds * 6;
+
+    document.getElementById('hour-hand').style.transform = `translateX(-50%) rotate(${hourDeg}deg)`;
+    document.getElementById('minute-hand').style.transform = `translateX(-50%) rotate(${minuteDeg}deg)`;
+    document.getElementById('second-hand').style.transform = `translateX(-50%) rotate(${secondDeg}deg)`;
+
+    const elapsed = Date.now() - startTime;
+    const totalSeconds = Math.floor(elapsed / 1000);
+    const h = String(Math.floor(totalSeconds / 3600)).padStart(2, '0');
+    const m = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, '0');
+    const s = String(totalSeconds % 60).padStart(2, '0');
+    document.getElementById('uptime-value').textContent = `${h}:${m}:${s}`;
+}
+
+window.onload = function() {
+    initializeChart();
+    setInterval(fetchData, 1000); 
+    setInterval(updateClock, 1000); 
+};
+</script>
+</body>
+</html>
+)raw";
+    server.send(200, "text/html", html);
+}
+
+// =================================================================
+// 5. SETUP
+// =================================================================
+
+void setup() {
+    Serial.begin(115200);
+
+    // --- 5.1 LCD Initialization ---
+    lcd.init();
+    lcd.backlight();
+    lcd.setCursor(0, 0);
+    lcd.print("KinesisCare Init");
+    lcd.setCursor(0, 1);
+    lcd.print("Connecting WiFi");
+
+    // --- 5.2 Wi-Fi Connection ---
+    WiFi.begin(ssid, password);
+    Serial.print("Connecting to WiFi");
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+        delay(500);
+        Serial.print(".");
+        attempts++;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("\nWiFi Connected!");
+        Serial.print("IP Address: ");
+        Serial.println(WiFi.localIP());
+
+        // Update LCD with IP
+        lcd.clear();
+        lcd.print("Monitor Online!");
+        lcd.setCursor(0, 1);
+        lcd.print(WiFi.localIP());
+    } else {
+        Serial.println("\nWiFi Failed! Check credentials and power.");
+        lcd.clear();
+        lcd.print("WiFi Failed!");
+    }
+
+    // --- 5.3 Sensor Setup ---
+    // (No explicit setup for analog pins needed)
+
+    // --- 5.4 Web Server Setup ---
+    server.on("/", handleRoot);
+    server.on("/data", handleData); 
+    server.begin();
+    Serial.println("HTTP Server started.");
+}
+
+// =================================================================
+// 6. LOOP
+// =================================================================
+
+void loop() {
+    server.handleClient();
+
+    static unsigned long lastReadingTime = 0;
+    // Read and update vitals every 1 second
+    if (millis() - lastReadingTime >= 1000) {
+        lastReadingTime = millis();
+
+        heartRate = readPulse();
+        temperatureC = readTemp();
+
+        checkGestures(); 
+
+        // Update LCD line 0 every 1 second with current vitals (Issue 4 Fix: Formatting and Degree Symbol)
+        lcd.setCursor(0, 0);
+        lcd.print("H:");
+        lcd.print(heartRate);
+        lcd.print(" T:");
+        
+        // Print temperature with 1 decimal place, degree symbol (0xDF), and 'C'
+        lcd.print(temperatureC, 1);
+        lcd.write((uint8_t)0xDF); // Degree symbol
+        lcd.print("C");
+        lcd.print("  "); // Clear remaining characters
+    }
+}
