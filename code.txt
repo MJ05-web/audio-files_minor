@@ -8,8 +8,8 @@
 // =================================================================
 
 // WiFi Credentials - ***UPDATE THESE BEFORE UPLOADING***
-const char* ssid = "dell";
-const char* password = "delllaptop1";
+const char* ssid = "d";
+const char* password = "d1";
 
 // === TELEGRAM SECRETS ===
 // !!! REPLACE THESE WITH YOUR ACTUAL BOT TOKEN AND CHAT ID !!!
@@ -1339,4 +1339,5 @@ void loop() {
         lcd.print("C");
         lcd.print("  "); // Clear remaining characters
     }
+
 }
